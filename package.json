@@ -1,0 +1,19 @@
+{
+  "name": "first-inning-ev",
+  "version": "0.1.0",
+  "description": "Calibrated first-inning (team U0.5 / NRFI) EV model: pulls live Fanatics/DraftKings odds, de-vigs to a fair line, runs an odds-ratio (log5) model on real first-inning data with market-calibrated regression, and ranks every leg + best parlays by EV.",
+  "type": "module",
+  "main": "index.mjs",
+  "scripts": {
+    "start": "node index.mjs",
+    "model": "node index.mjs",
+    "verify": "node verify.mjs",
+    "backtest": "node backtest.mjs",
+    "watch": "node watch.mjs",
+    "bot": "node bot.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "discord.js": "^14.26.4"
+  }
+}
