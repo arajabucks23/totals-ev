@@ -142,7 +142,7 @@ export function gameReadParts(g) {
 
   const pickTxt = b
     ? `${b.side} ${b.line} ${b.american} (${b.book})   edge ${sign(b.edgePts)}pts   EV ${sign(b.evPct)}%`
-    : 'no priced side at FanDuel/DraftKings';
+    : (g.staleLine ? `no play — stale/outlier line (my books ${g.mainLine} vs market ${g.marketMain})` : 'no priced side at FanDuel/DraftKings');
   const pModel = b ? (b.side === 'Under' ? g.modelUnderMain : g.modelOverMain) : g.modelUnderMain;
   const pMkt = g.marketFairUnderMain == null ? null : (b && b.side === 'Over' ? 1 - g.marketFairUnderMain : g.marketFairUnderMain);
 
@@ -160,6 +160,7 @@ export function gameReadParts(g) {
     `COND    ${cond}`,
     (g.thin ? ansi(YEL, `⚠ thin starter sample (bf ${g.minSpBf}) — excluded from playable`) : null),
     (g.gap != null && g.gap > 1.25 ? ansi(YEL, `⚠ model/market gap ${fx(g.gap, 1)} runs — excluded from playable`) : null),
+    (g.staleLine ? ansi(YEL, `⚠ stale/outlier line — my books ${g.mainLine} vs market ${g.marketMain}; skipped (no play)`) : null),
     '',
     `${pad(nick(g.away) + ' bats', 20)} vs ${spHome?.name || 'TBD'} (${spHome?.throws || '?'})  opp ${oppStr(spHome?.oppOBP, spHome?.oppSLG, side)} bf ${spHome?.bf ?? '?'}`,
     ...batterLines(d.lineups?.away, side),
@@ -182,7 +183,7 @@ function boardTableLines(games) {
   const head = pad('MATCHUP', 22) + padL('PROJ', 5) + padL('LINE', 6) + '  ' + pad('BEST PLAY', 22) + padL('EV', 7);
   const rows = games.map((g) => {
     const bp = g.best ? `${g.best.side} ${g.best.line} ${g.best.american} ${bookAbbr(g.best.book)}` : '—';
-    const flag = g.thin ? ' ⚠thin' : (g.gap != null && g.gap > 1.25 ? ' ⚠gap' : '');
+    const flag = g.staleLine ? ' ⚠stale' : (g.thin ? ' ⚠thin' : (g.gap != null && g.gap > 1.25 ? ' ⚠gap' : ''));
     const evStr = g.best ? sign(Number(g.best.evPct)) + '%' : '—';
     const evVal = g.best ? g.best.evPct : null;
     return pad(matchup(g), 22) + padL(fx(g.meanTotal, 1), 5) + padL(g.mainLine ?? '—', 6) + '  '
@@ -242,6 +243,69 @@ export function buildGameReadParts(j, names) {
   const parts = [];
   for (const g of hit) parts.push(...gameReadParts(g));
   return { parts, found: hit.length, missing };
+}
+
+// ---- RECAP (/recap) -------------------------------------------------------------------------
+// Grade picks (deduped to the last line seen before first pitch — our closing-line proxy) against
+// final scores, so you can recap results in Discord. `result` is what src/settle.mjs returns
+// ({ graded, summary }). Two modes:
+//   allGames:false  → the +EV bets I logged (data/totals-predictions.jsonl)
+//   allGames:true   → the FULL slate's closing-EV picks (data/totals-board.jsonl)
+const recapMatchup = (p) => `${nick((p.away ?? p.game?.split(' @ ')[0]))} @ ${nick((p.home ?? p.game?.split(' @ ')[1]))}`;
+const mmdd = (d) => { const [, m, day] = String(d).split('-'); return m && day ? `${+m}/${+day}` : d; };
+const resColor = (res) => (res === 'WIN' ? GRN : res === 'LOSS' ? RED : YEL);
+const recordLine = (label, list) => {
+  const w = list.filter((g) => g.res === 'WIN').length, l = list.filter((g) => g.res === 'LOSS').length;
+  const push = list.filter((g) => g.res === 'PUSH').length;
+  const profit = list.reduce((s, g) => s + (g.pl || 0), 0), staked = w + l + push;
+  const dec = w + l;
+  const roiStr = staked ? (profit / staked * 100 >= 0 ? '+' : '') + (profit / staked * 100).toFixed(1) + '%' : '—';
+  return `*${label} ${w}-${l}${push ? `-${push}` : ''}* (${dec ? (w / dec * 100).toFixed(0) : '0'}%)  ·  ${staked}u staked  ·  P/L ${(profit >= 0 ? '+' : '') + profit.toFixed(2)}u  ·  ROI ${roiStr}`;
+};
+
+export function buildRecapParts(result, { onlyDate = null, allGames = false } = {}) {
+  const graded = result?.graded ?? [];
+  const done = graded.filter((g) => !g.pending).sort((a, b) => (a.date + a.game).localeCompare(b.date + b.game));
+  const pend = graded.filter((g) => g.pending);
+  const src = allGames ? 'every game' : 'logged +EV bets';
+
+  if (!graded.length) {
+    const noun = allGames ? 'board data logged' : 'logged +EV bets';
+    return [`*Totals recap${onlyDate ? ` — ${onlyDate}` : ''}:* no ${noun}${onlyDate ? ' for that date' : ' yet'}. The full-board recap only has data from the day this was enabled onward (the free odds feed can't backfill past closing lines). Results appear here once that day's games go final.`];
+  }
+
+  const header = `*Totals closing-EV recap${onlyDate ? ` — ${onlyDate}` : ''}*  ·  ${src}, graded at the logged (closing-proxy) line & price`;
+  const parts = [];
+
+  if (done.length) {
+    const head = pad('DATE', 6) + pad('MATCHUP', 22) + pad('PLAY', 24) + padL('FIN', 4) + padL('RES', 6) + padL('EV', 7) + padL('P/L', 8) + (allGames ? '  ' : '');
+    const rows = done.map((g) => {
+      const play = `${g.side} ${g.line} ${decToAmerican(g.dec)} ${bookAbbr(g.book)}`;
+      const plStr = (g.pl >= 0 ? '+' : '') + Number(g.pl).toFixed(2) + 'u';
+      // In all-games mode, mark picks that DIDN'T clear the guards (thin SP / big model-market gap):
+      // shown for the recap but not something the model would actually bet.
+      const flag = allGames && g.playable === false ? ansi(YEL, '  ' + (g.gap != null && g.gap > 1.25 ? '⚠gap' : g.thin ? '⚠thin' : '⚠')) : '';
+      return pad(mmdd(g.date), 6) + pad(recapMatchup(g), 22) + ansi(resColor(g.res), pad(play, 24))
+        + padL(g.total, 4) + ansi(resColor(g.res), padL(g.res, 6)) + evc(g.evPct, padL(sign(g.evPct) + '%', 7))
+        + ansi(resColor(g.res), padL(plStr, 8)) + flag;
+    });
+    parts.push(...section(header, [head, ...rows], 'ansi'));
+  } else {
+    parts.push(header);
+  }
+
+  // Overall record; in all-games mode also break out the PLAYABLE subset (what I'd actually bet).
+  parts.push(recordLine(allGames ? 'All games' : 'Record', done));
+  if (allGames) {
+    const play = done.filter((g) => g.playable !== false);
+    if (play.length && play.length !== done.length) parts.push(recordLine('Playable only', play));
+  }
+
+  if (pend.length) {
+    parts.push(...section(`*Pending — awaiting final (${pend.length}):*`,
+      pend.map((g) => `${pad(mmdd(g.date), 6)}${pad(recapMatchup(g), 22)} ${g.side} ${g.line} ${decToAmerican(g.dec)} (${bookAbbr(g.book)})`), 'ansi'));
+  }
+  return parts;
 }
 
 // Compact one-liners for the watcher's own console log (not sent to Discord).

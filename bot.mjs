@@ -26,7 +26,8 @@ import { fileURLToPath } from 'node:url';
 import { Client, Events, GatewayIntentBits, REST, Routes, SlashCommandBuilder } from 'discord.js';
 import { localDate } from './src/store.mjs';
 import { runModelJsonAsync } from './src/runmodel.mjs';
-import { buildBoardParts, buildGameReadParts, toDiscordContent } from './src/render.mjs';
+import { settleBoard } from './src/settle.mjs';
+import { buildBoardParts, buildGameReadParts, buildRecapParts, toDiscordContent } from './src/render.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -59,6 +60,10 @@ const commands = [
     .setDescription('Detailed totals read for specific matchup(s)')
     .addStringOption((o) => o.setName('teams').setDescription('Comma-separated teams, e.g. Astros, Rangers').setRequired(true))
     .addStringOption(dateOpt),
+  new SlashCommandBuilder()
+    .setName('recap')
+    .setDescription("Closing-EV recap: every game's pick + result at the closing-proxy line")
+    .addStringOption(dateOpt),
 ].map((c) => c.toJSON());
 
 async function registerCommands() {
@@ -77,6 +82,15 @@ async function replyParts(interaction, parts) {
 const names = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
 
 async function handle(interaction) {
+  // /recap grades the FULL logged board vs finals — no model run, no Odds API credits. `date` is
+  // OPTIONAL: omit to recap every logged slate, or pass one to recap a single day.
+  if (interaction.commandName === 'recap') {
+    const only = interaction.options.getString('date') || null;
+    const result = await settleBoard({ onlyDate: only });
+    await replyParts(interaction, buildRecapParts(result, { onlyDate: only, allGames: true }));
+    return;
+  }
+
   const date = interaction.options.getString('date') || localDate();
   // Pull lineups live (free MLB API), and refresh odds at most once every 5 minutes: a command
   // reuses the shared snapshot if it's < 5 min old, else fetches fresh — keeping lines current while

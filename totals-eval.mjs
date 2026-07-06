@@ -24,7 +24,7 @@
 import {
   fetchLiveLineups, liveLineupFor, projLineupFor, livePitcherFor, liveMatchupFor,
 } from './src/lineups_live.mjs';
-import { simulateTotals, probOver, tempMult, windMult } from './src/gamesim.mjs';
+import { simulateTotals, probOver, tempMult, windMult, OVER_CAL } from './src/gamesim.mjs';
 import { loadBullpens, penFor } from './src/bullpen.mjs';
 import { parkFactorFor } from './src/parkfactors.mjs';
 import { STADIUMS, weatherFeatures } from './src/weather.mjs';
@@ -40,6 +40,8 @@ const END = args[1] || '2025-06-14';
 const SIMS = Number(flag('sims', 6000));
 const TEMP = has('temp');            // also analyze a game-time temperature run term
 const WIND = has('wind');            // also analyze a game-time wind (carry) run term
+const ROWS = has('rows');            // also print the per-game projection-vs-final results table
+const TOPN = flag('topn', null);     // grade each day's top-N highest-conviction model plays (proxy)
 
 const addDays = (d, n) => { const x = new Date(`${d}T00:00:00Z`); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
 const hashStr = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; };
@@ -99,7 +101,8 @@ for (const date of dates) {
       park: parkFactorFor(f.home), sims: SIMS,
       seed: hashStr(`${date}|${key}`),
     });
-    rows.push({ date, matchup: key, home: f.home, when: homeMatch?.gameTime, pred: res.mean, actual: f.total, pOver85: probOver(res, 8.5) });
+    rows.push({ date, matchup: key, home: f.home, when: homeMatch?.gameTime, pred: res.mean, actual: f.total, pOver85: probOver(res, 8.5),
+      pOver: { 7.5: probOver(res, 7.5), 8.5: probOver(res, 8.5), 9.5: probOver(res, 9.5), 10.5: probOver(res, 10.5) } });
   }
   process.stderr.write(`  ${date}: ${finals.length} finals, ${rows.filter((r) => r.date === date).length} modeled\n`);
 }
@@ -140,6 +143,85 @@ const cov = mean(rows.map((r) => (r.pred - mPred) * (r.actual - mAct)));
 const sdP = Math.sqrt(mean(preds.map((x) => (x - mPred) ** 2)));
 const sdA = Math.sqrt(mean(acts.map((x) => (x - mAct) ** 2)));
 console.log(`\n  corr(pred, actual) = ${(cov / (sdP * sdA)).toFixed(3)}   (single-game totals are very noisy; small positive is expected)`);
+
+// OVER-RATE CALIBRATION — the betting-relevant check. Run totals are right-skewed, so a fair market
+// line sits BELOW the mean; what must match reality is the probability MASS past the line, not the
+// mean. For each reference line the model's mean P(over) should ≈ the actual fraction of games that
+// went over (pushes counted as half). A persistent + Δ means the model over-bets Overs, - means Unders.
+console.log(`\nOVER-RATE CALIBRATION (model mean P(over L) vs actual over-rate; the real test for O/U betting)`);
+console.log(`  (cal = raw × OVER_CAL ${OVER_CAL}; calΔ is what the live model actually bets on)`);
+for (const L of [7.5, 8.5, 9.5, 10.5]) {
+  const modelP = mean(rows.map((r) => r.pOver[L]));
+  const calP = OVER_CAL * modelP;
+  const act = mean(rows.map((r) => (r.actual > L ? 1 : r.actual === L ? 0.5 : 0)));
+  console.log(`  @${L.toFixed(1).padStart(4)}: raw ${(modelP * 100).toFixed(1).padStart(5)}%   cal ${(calP * 100).toFixed(1).padStart(5)}%   actual ${(act * 100).toFixed(1).padStart(5)}%   rawΔ ${((modelP - act) * 100 >= 0 ? '+' : '') + ((modelP - act) * 100).toFixed(1)}  calΔ ${((calP - act) * 100 >= 0 ? '+' : '') + ((calP - act) * 100).toFixed(1)}pts`);
+}
+
+// --- Optional: per-game results table (projection vs actual final), grouped by date ----------
+if (ROWS) {
+  console.log(`\n=== PER-GAME RESULTS ${START} .. ${END} ===`);
+  const byDate = new Map();
+  for (const r of rows) { if (!byDate.has(r.date)) byDate.set(r.date, []); byDate.get(r.date).push(r); }
+  for (const date of [...byDate.keys()].sort()) {
+    const gs = byDate.get(date).sort((a, b) => Math.abs(b.pred - b.actual) - Math.abs(a.pred - a.actual));
+    console.log(`\n${date}`);
+    console.log('  ' + 'MATCHUP'.padEnd(42) + 'proj'.padStart(6) + 'final'.padStart(7) + 'err'.padStart(7) + '  side hit');
+    for (const r of gs) {
+      const err = r.pred - r.actual;
+      // "lean" = the side the model would take vs a line AT the actual midpoint is undefined w/o a
+      // market line; instead show whether the model's mean landed on the correct side of 8.5 (the
+      // most common reference) so you can eyeball directional accuracy.
+      const modelSide = r.pred >= 8.5 ? 'Over' : 'Under';
+      const actualSide = r.actual > 8.5 ? 'Over' : r.actual < 8.5 ? 'Under' : 'Push';
+      const hit = actualSide === 'Push' ? '—' : (modelSide === actualSide ? 'WIN' : 'miss');
+      console.log('  ' + r.matchup.padEnd(42) + r.pred.toFixed(1).padStart(6) + String(r.actual).padStart(7) +
+        ((err >= 0 ? '+' : '') + err.toFixed(1)).padStart(7) + '   ' + modelSide.padEnd(6) + hit);
+    }
+    const bias = mean(gs.map((r) => r.pred - r.actual));
+    const dmae = mean(gs.map((r) => Math.abs(r.pred - r.actual)));
+    const wins = gs.filter((r) => r.actual !== 8.5 && (r.pred >= 8.5) === (r.actual > 8.5)).length;
+    const dec = gs.filter((r) => r.actual !== 8.5).length;
+    console.log(`  day: n=${gs.length}  bias ${(bias >= 0 ? '+' : '') + bias.toFixed(2)}  MAE ${dmae.toFixed(2)}  vs-8.5 direction ${wins}/${dec}`);
+  }
+  const totWins = rows.filter((r) => r.actual !== 8.5 && (r.pred >= 8.5) === (r.actual > 8.5)).length;
+  const totDec = rows.filter((r) => r.actual !== 8.5).length;
+  console.log(`\n  TOTAL vs-8.5 directional: ${totWins}/${totDec} (${(totWins / totDec * 100).toFixed(1)}%)  — note: this is NOT a bet record (no market lines); it's a directional sanity check.`);
+}
+
+// --- Optional: daily TOP-N conviction plays (PROXY — no market lines, so hit-rate not ROI) ---
+// IMPORTANT: this is NOT a real EV/bet backtest. True EV needs the historical market price + line,
+// which we don't have. Here we approximate each game's line as the nearest standard line to the
+// projection, take the side the model favours, rank by conviction |P(side) - 0.5|, and grade the
+// top N per day against the actual final. It answers "when the model leans hardest, is it right?"
+if (TOPN) {
+  const N = Math.max(1, Number(TOPN) || 3);
+  const LINES = [7.5, 8.5, 9.5, 10.5];
+  const pick = (r) => {
+    const L = LINES.reduce((best, x) => (Math.abs(x - r.pred) < Math.abs(best - r.pred) ? x : best), LINES[0]);
+    const pOver = r.pOver[L];
+    const side = pOver >= 0.5 ? 'Over' : 'Under';
+    return { L, side, conv: Math.abs(pOver - 0.5) };
+  };
+  const byDate = new Map();
+  for (const r of rows) { if (!byDate.has(r.date)) byDate.set(r.date, []); byDate.get(r.date).push(r); }
+  let tW = 0, tL = 0, tP = 0;
+  console.log(`\n=== DAILY TOP-${N} CONVICTION PLAYS (PROXY — directional hit-rate, NOT EV/ROI) ===`);
+  for (const date of [...byDate.keys()].sort()) {
+    const picks = byDate.get(date).map((r) => ({ r, ...pick(r) })).sort((a, b) => b.conv - a.conv).slice(0, N);
+    console.log(`\n${date}`);
+    let dW = 0, dL = 0, dP = 0;
+    for (const p of picks) {
+      const a = p.r.actual;
+      const res = a === p.L ? 'PUSH' : ((p.side === 'Over') === (a > p.L) ? 'WIN' : 'LOSS');
+      if (res === 'WIN') { dW++; tW++; } else if (res === 'LOSS') { dL++; tL++; } else { dP++; tP++; }
+      console.log('  ' + p.r.matchup.padEnd(42) + `${p.side} ${p.L}`.padEnd(11) + `proj ${p.r.pred.toFixed(1)}`.padEnd(11) + `final ${a}`.padEnd(11) + res);
+    }
+    console.log(`  day: ${dW}-${dL}${dP ? `-${dP}` : ''}`);
+  }
+  const dec = tW + tL;
+  console.log(`\n  TOTAL: ${tW}-${tL}${tP ? `-${tP}` : ''}  (${dec ? (tW / dec * 100).toFixed(1) : '0'}% of decisions)`);
+  console.log(`  NOTE: hit-rate only — with no historical prices this is NOT ROI. Break-even at -110 is ~52.4%.`);
+}
 
 // --- Optional: game-time TEMPERATURE run term -----------------------------------------------
 if (TEMP) {

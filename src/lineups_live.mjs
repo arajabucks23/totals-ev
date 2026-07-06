@@ -120,7 +120,11 @@ async function fetchPeople(ids, season) {
 // Build the live-lineup payload for a date. Returns null on any failure.
 //   { date, fetchedAt, byTeam:{team:[{name,bats,obp,slg,pa}]}, pitcherHand:{name:'L'|'R'}, posted:[teams], statuses:{team:state} }
 export async function fetchLiveLineups(date, { ttlMin = 20, force = false } = {}) {
-  const cacheFile = join(DATA_DIR, `lineups-${date}.json`);
+  // Backtest-only: FORCE_PROJECTED=1 makes the model use each team's most-recent PRIOR batting order
+  // (a "pre-lineup" projection) instead of the day's confirmed lineup — to measure how the picks would
+  // have done if bet BEFORE lineups posted. Cached separately so it never clobbers the confirmed cache.
+  const forceProj = process.env.FORCE_PROJECTED === '1';
+  const cacheFile = join(DATA_DIR, `lineups-${date}${forceProj ? '-proj' : ''}.json`);
   if (!force && existsSync(cacheFile)) {
     const ageMin = (Date.now() - statSync(cacheFile).mtimeMs) / 60000;
     if (ageMin < ttlMin) {
@@ -141,8 +145,8 @@ export async function fetchLiveLineups(date, { ttlMin = 20, force = false } = {}
     const needProj = new Set();
     for (const g of games) {
       const a = normalizeTeam(g.teams.away.team.name), h = normalizeTeam(g.teams.home.team.name);
-      if (!confirmed.has(a)) needProj.add(a);
-      if (!confirmed.has(h)) needProj.add(h);
+      if (forceProj || !confirmed.has(a)) needProj.add(a);
+      if (forceProj || !confirmed.has(h)) needProj.add(h);
     }
     const projRaw = await fetchRecentLineups(date, needProj);
 
@@ -210,10 +214,13 @@ export async function fetchLiveLineups(date, { ttlMin = 20, force = false } = {}
     const projByTeam = {};
     const projDate = {};
     for (const [team, { players, date: pd }] of projRaw) {
-      if (confirmed.has(team)) continue; // confirmed always wins
+      if (!forceProj && confirmed.has(team)) continue; // confirmed always wins (unless forcing projected)
       projByTeam[team] = players.map(toHitter);
       projDate[team] = pd;
     }
+    // Pre-lineup mode: overwrite the confirmed orders with the projected (prior-game) orders so the
+    // grader — which reads byTeam first — simulates what we'd have bet BEFORE lineups were posted.
+    if (forceProj) for (const t of Object.keys(projByTeam)) byTeam[t] = projByTeam[t];
 
     const payload = { date, fetchedAt: new Date().toISOString(), byTeam, projByTeam, projDate, pitcherHand, pitchers, matchups, posted, statuses, games: games.length };
     try { mkdirSync(DATA_DIR, { recursive: true }); writeFileSync(cacheFile, JSON.stringify(payload)); } catch { /* cache best-effort */ }

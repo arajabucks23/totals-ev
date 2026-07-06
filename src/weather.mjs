@@ -193,32 +193,53 @@ async function fetchJson(url, ms = 8000) {
   } finally { clearTimeout(t); }
 }
 
-// Read the hourly forecast for one park and pick the row nearest first pitch (UTC).
+// Two Open-Meteo endpoints share one shape. The FORECAST API only serves a recent window
+// (~short past + 16-day future); anything older silently returns no rows (which is how the
+// April backfills came back neutral). The ARCHIVE API (ERA5 reanalysis) serves historical
+// actuals but lags ~5 days. So we pick by date age and FALL BACK to the other on empty —
+// live slates use forecast, historical backfills use archive, and old dates finally get real
+// temp/wind instead of the neutral 1.0 constant.
+const OM_FORECAST = 'https://api.open-meteo.com/v1/forecast';
+const OM_ARCHIVE = 'https://archive-api.open-meteo.com/v1/archive';
+const HOURLY_FC = 'temperature_2m,apparent_temperature,precipitation_probability,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m';
+const HOURLY_AR = 'temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation'; // archive has no precip PROBABILITY
+const parkUrl = (base, s, date, hourly) => `${base}?latitude=${s.lat}&longitude=${s.lon}`
+  + `&hourly=${hourly}&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=GMT&start_date=${date}&end_date=${date}`;
+
+// Read the hourly weather for one park and pick the row nearest first pitch (UTC).
 async function fetchPark(s, date, whenISO) {
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${s.lat}&longitude=${s.lon}`
-    + `&hourly=temperature_2m,apparent_temperature,precipitation_probability,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m`
-    + `&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=GMT&start_date=${date}&end_date=${date}`;
-  const j = await fetchJson(url);
-  const times = j?.hourly?.time;
-  if (!Array.isArray(times) || !times.length) throw new Error('no hourly data');
-  const target = whenISO ? new Date(whenISO).getTime() : new Date(`${date}T23:00:00Z`).getTime();
-  let bi = 0, bd = Infinity;
-  for (let i = 0; i < times.length; i++) {
-    const dt = Math.abs(new Date(`${times[i]}:00Z`).getTime() - target); // times are GMT, no zone suffix
-    if (dt < bd) { bd = dt; bi = i; }
+  const daysOld = (Date.now() - new Date(`${date}T12:00:00Z`).getTime()) / 86400000;
+  const order = daysOld > 5
+    ? [[OM_ARCHIVE, HOURLY_AR], [OM_FORECAST, HOURLY_FC]]  // old date: archive first
+    : [[OM_FORECAST, HOURLY_FC], [OM_ARCHIVE, HOURLY_AR]]; // recent/live: forecast first
+  let lastErr;
+  for (const [base, hourly] of order) {
+    try {
+      const j = await fetchJson(parkUrl(base, s, date, hourly));
+      const H = j?.hourly;
+      const times = H?.time;
+      if (!Array.isArray(times) || !times.length) { lastErr = new Error('no hourly data'); continue; }
+      if (!Array.isArray(H.temperature_2m) || H.temperature_2m.every((x) => x == null)) { lastErr = new Error('no temps'); continue; }
+      const target = whenISO ? new Date(whenISO).getTime() : new Date(`${date}T23:00:00Z`).getTime();
+      let bi = 0, bd = Infinity;
+      for (let i = 0; i < times.length; i++) {
+        const dt = Math.abs(new Date(`${times[i]}:00Z`).getTime() - target); // times are GMT, no zone suffix
+        if (dt < bd) { bd = dt; bi = i; }
+      }
+      return {
+        cf: s.cf, roof: s.roof,
+        tempF: H.temperature_2m?.[bi] ?? null,
+        feelsF: H.apparent_temperature?.[bi] ?? null,
+        precipPct: H.precipitation_probability?.[bi] ?? null,
+        code: H.weather_code?.[bi] ?? null,
+        windMph: H.wind_speed_10m?.[bi] ?? null,
+        gustMph: H.wind_gusts_10m?.[bi] ?? null,
+        windFromDeg: H.wind_direction_10m?.[bi] ?? null,
+        at: times[bi],
+      };
+    } catch (e) { lastErr = e; }
   }
-  const H = j.hourly;
-  return {
-    cf: s.cf, roof: s.roof,
-    tempF: H.temperature_2m?.[bi] ?? null,
-    feelsF: H.apparent_temperature?.[bi] ?? null,
-    precipPct: H.precipitation_probability?.[bi] ?? null,
-    code: H.weather_code?.[bi] ?? null,
-    windMph: H.wind_speed_10m?.[bi] ?? null,
-    gustMph: H.wind_gusts_10m?.[bi] ?? null,
-    windFromDeg: H.wind_direction_10m?.[bi] ?? null,
-    at: times[bi],
-  };
+  throw lastErr ?? new Error('weather fetch failed');
 }
 
 // Fetch (and cache) weather for every home park in `details`. Returns a Map home -> w.

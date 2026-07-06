@@ -23,19 +23,45 @@
 
 import { batterEvents, advWalk, LG_OBP_X, LG_SLG_X } from './lineup.mjs';
 
-// Global run-environment calibration. Tuned so a league-average matchup (OBP .315 / SLG .404,
-// league-average SP lines, neutral park) reproduces the real MLB league game total: mean ~8.6
-// runs with SD ~4.3 — i.e. the whole distribution shape matches, not just the mean. Re-tune in
-// totals-eval.mjs against historical finals if the league run environment shifts.
-export const RUN_ENV = { obpMult: 1.01, slgMult: 1.01 };
+// Calibration overrides (backtest / A-B only). Every calibration constant below defaults to its
+// SHIPPED value; set the matching env var to replay an older calibration without editing this file.
+// The live bot never sets these, so production always uses the shipped defaults. Used by
+// scripts/playable-record.mjs to grade the model BEFORE vs AFTER a calibration change.
+//   RUN_ENV_MULT   -> RUN_ENV.obpMult & .slgMult   (old model: 1.01)
+//   TEMP_COEF_COLD -> cold-side temp slope          (old flat model: 0.00202)
+//   TEMP_COEF_WARM -> warm-side temp slope          (old flat model: 0.00202)
+//   TEMP_BASE      -> temp pivot in F               (default 72)
+//   OVER_CAL       -> P(over) shrink                (old model: 0.90)
+const _envNum = (k, d) => (process.env[k] != null && process.env[k] !== '' && !Number.isNaN(Number(process.env[k])) ? Number(process.env[k]) : d);
+
+// Global run-environment calibration: a single knob that scales every hitter's OBP/SLG so the sim
+// reproduces the CURRENT league run environment. Re-tuned 2026-07 against real finals with the
+// live temperature term applied (totals-eval --temp): the prior 1.01 was calibrated to a ~8.6-run
+// league and under-predicted 2026's higher-scoring slate by ~0.8 runs across both a hot (Jul) and a
+// cool (Apr) window. 1.07 centres the live (temp-adjusted) bias to ≈0 on both windows (hot +0.22,
+// cool -0.13, ~200 games) — mean actual now ~9.4-9.8. Re-run totals-eval --temp on a hot AND a cool
+// window and nudge this if the league run environment shifts again (keep both window biases near 0).
+export const RUN_ENV = { obpMult: _envNum('RUN_ENV_MULT', 1.07), slgMult: _envNum('RUN_ENV_MULT', 1.07) };
 export const DEFAULT_SIMS = 40000;
 export const SP_BF_CAP = 24;            // ~batters a starter faces before the pen (~5.5 IP); tune in validation
 
-// Game-time temperature run term. Validated on 474 completed 2025 games (totals-eval --temp):
-// scoring rises ~2.0% per +10F above ~72F, which matches the well-known empirical estimate and
-// removes most of the summer calibration bias (-0.32 -> -0.12). tempF is clamped to [40,100].
-export const TEMP_COEF = 0.00202, TEMP_BASE = 72;
-export const tempMult = (tempF) => (tempF == null ? 1 : 1 + TEMP_COEF * (Math.max(40, Math.min(100, tempF)) - TEMP_BASE));
+// Game-time temperature run term — ASYMMETRIC. RE-FIT 2026-07 on 2026 finals (totals-eval --temp)
+// after the archive-weather fix. The old flat ~2.0%/10F was too weak on cold days and a single linear
+// slope can't fit the data: the temp EFFECT is asymmetric. Residuals by bucket (cool Apr + hot Jul):
+//   BELOW 72F, both windows over-predict (cool -2.1 R @48F, hot -1.0 R @68F) -> need a STEEP down slope.
+//   AT/ABOVE 72F, the signal is weak and window-inconsistent (cool wants +, hot ~flat) -> stay GENTLE.
+// So we use a steep cold coef and a gentle warm coef through the 72F pivot. This kills the cold-day
+// OVER-prediction (which is what drove cold-day Over busts like the 61F 5/24 pick) without the summer
+// over-correction a single strong linear slope caused (4.5% pushed the hot-window bias +0.28->+0.53).
+// Shipped 0.0050 cold / 0.0018 warm improves BOTH disjoint windows on BOTH metrics vs the old 2%:
+//   cool MAE 3.403->3.351, bias +0.16->-0.09 ; hot MAE 3.591->3.583, bias +0.28->+0.24.
+// tempF clamped [40,100]. Re-fit if totals-eval --temp buckets trend off 0.
+export const TEMP_COEF_COLD = _envNum('TEMP_COEF_COLD', 0.0050), TEMP_COEF_WARM = _envNum('TEMP_COEF_WARM', 0.0018), TEMP_BASE = _envNum('TEMP_BASE', 72);
+export const tempMult = (tempF) => {
+  if (tempF == null) return 1;
+  const t = Math.max(40, Math.min(100, tempF));
+  return 1 + (t < TEMP_BASE ? TEMP_COEF_COLD : TEMP_COEF_WARM) * (t - TEMP_BASE);
+};
 
 // Game-time WIND (carry) run term. Wind out to center field carries fly balls (more scoring);
 // wind in suppresses them. We do NOT fit the coefficient to our sample — a direct fit was unstable
@@ -199,4 +225,26 @@ export function probUnder(res, line) {
   let under = 0;
   for (const [runs, c] of res.hist) if (runs < line) under += c;
   return under / res.n;
+}
+
+// ---- P(over) calibration -------------------------------------------------------------------
+// A multiplicative shrink on the sim's raw P(over) (betting probabilities only; the projected
+// mean is unchanged). RE-TUNED 2026-07 after the asymmetric temp term landed: the old 0.90 was
+// fit to a pre-temp-fix hot window where raw P(over) ran ~4-6pts high. With the temp term fixed
+// the RAW over-rate is now well-centered (cool rawΔ ~0 across all lines; hot rawΔ +1.3..+2.8), so
+// 0.90 OVER-shrank — it drove calibrated P(over) 4-8pts LOW, manufacturing a systematic Under lean
+// (the same lean that fed the top-EV pick its losing high-total Unders). 0.96 centers the CALIBRATED
+// over-rate on both disjoint windows: cool calΔ now -4.7/-1.9/-2.0/-1.4, hot -1.2/-0.7/+0.9/+1.3
+// (@7.5/8.5/9.5/10.5) vs the old -8.4/-5.2/-4.6/-3.6 (cool). Re-fit if a fresh totals-eval over-rate
+// check drifts from ~0. Set OVER_CAL = 1 to disable.
+export const OVER_CAL = _envNum('OVER_CAL', 0.96);
+
+// Calibrated { over, under, push } at a line, preserving integer-line push mass. Use this for EV.
+export function overUnderCal(res, line) {
+  const overRaw = probOver(res, line);
+  const underRaw = probUnder(res, line);
+  const push = Math.max(0, 1 - overRaw - underRaw);
+  const over = OVER_CAL * overRaw;
+  const under = Math.max(0, 1 - over - push);
+  return { over, under, push };
 }
