@@ -185,6 +185,37 @@ summarize('TOP-EV pick / day (guards OFF)', topAll);
 showList('TOP-EV GUARDED pick per day', topGuarded);
 summarize('TOP-EV GUARDED pick / day', topGuarded);
 
+// THE DAILY RULE (frozen): highest-EV pick either side, EV>=6%, real price; if it's an Over it must
+// be on a total >=8.5 in a park >=0.97 (skip low-total duel traps + pitcher's parks); Unders unrestricted.
+const rulePasses = (p) => p.ev >= 0.06 && (p.side === 'Over' ? (p.line >= 8.5 && p.park >= 0.97) : true);
+const topRule = topPerDay(all.filter(rulePasses));
+showList('DAILY RULE pick per day (top-EV either side; Over needs line>=8.5 & park>=0.97)', topRule);
+summarize('DAILY RULE pick / day', topRule);
+
+// OVER-ONLY with the full gates: best Over/day, edge>=6%, line>=8.5, park>=0.97.
+const topOverGated = topPerDay(all.filter((p) => p.side === 'Over' && p.ev >= 0.06 && p.line >= 8.5 && p.park >= 0.97));
+showList('OVER-ONLY (full gates: edge>=6%, line>=8.5, park>=0.97)', topOverGated);
+summarize('OVER-ONLY (full gates) / day', topOverGated);
+
+// SIMILAR-SPOT analysis: for the rule's Over picks, bucket by projected total (line+gap, since Overs
+// have mean>line) and by run-gap (proj - line). Lets us ask "how have bets that look like TODAY done?"
+const recPart = (list) => { const w = list.filter((p) => p.res === 'WIN').length, l = list.filter((p) => p.res === 'LOSS').length, pu = list.length - w - l; const pl = list.reduce((s, x) => s + x.pl, 0); return `${w}-${l}${pu ? '-' + pu : ''}  win% ${w + l ? (w / (w + l) * 100).toFixed(0) : '0'}%  ROI ${(list.length ? pl / list.length * 100 : 0).toFixed(0)}%  (${list.length})`; };
+console.log(`\nSIMILAR-SPOT buckets (rule's Over picks; proj = line + run-gap):`);
+console.log(`  proj total >= 11 (elite off / weak pitch, like today 11.6):  ${recPart(topOverGated.filter((p) => p.line + p.gap >= 11))}`);
+console.log(`  proj total 10-11 :                                           ${recPart(topOverGated.filter((p) => p.line + p.gap >= 10 && p.line + p.gap < 11))}`);
+console.log(`  proj total  9-10 :                                           ${recPart(topOverGated.filter((p) => p.line + p.gap >= 9 && p.line + p.gap < 10))}`);
+console.log(`  run-gap >= 2.0 (big model edge, like today ~2.1):            ${recPart(topOverGated.filter((p) => p.gap >= 2.0))}`);
+console.log(`  run-gap 1.5-2.0 :                                            ${recPart(topOverGated.filter((p) => p.gap >= 1.5 && p.gap < 2.0))}`);
+// TIGHT BAND on today's exact signature: edge ~2.1 runs. Use ALL +EV Over picks (not just top/day)
+// so the sample isn't starved, across gap windows centered on 2.1.
+const overAll = all.filter((p) => p.side === 'Over' && p.ev >= 0.06 && p.line >= 8.5 && p.park >= 0.97);
+console.log(`\nTODAY'S SIGNATURE — edge ~2.1 runs (all qualifying Over picks, not one/day):`);
+console.log(`  edge 1.9-2.3 (bullseye on today):                            ${recPart(overAll.filter((p) => p.gap >= 1.9 && p.gap <= 2.3))}`);
+console.log(`  edge 2.0-2.5 :                                               ${recPart(overAll.filter((p) => p.gap >= 2.0 && p.gap <= 2.5))}`);
+console.log(`  edge >= 2.1 :                                                ${recPart(overAll.filter((p) => p.gap >= 2.1))}`);
+console.log(`  edge >= 2.1 & line ~9-10 (exact spot):                       ${recPart(overAll.filter((p) => p.gap >= 2.1 && p.line >= 9 && p.line <= 10))}`);
+console.log(`  EV 10-20% (like today ~13%):                                 ${recPart(topOverGated.filter((p) => p.ev >= 0.10 && p.ev < 0.20))}`);
+
 // The strategy under test: best (highest-EV) OVER on the board each day, edge >= 6%, guards off.
 const topOver = topPerDay(all.filter((p) => p.side === 'Over' && p.ev >= 0.06));
 showList('BEST OVER pick per day (edge>=6%, guards OFF)', topOver);

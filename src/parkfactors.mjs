@@ -33,7 +33,9 @@ const PARK_TOTALS = {
   'Detroit Tigers': 0.98,
   'Cleveland Guardians': 0.98,
   'Pittsburgh Pirates': 0.97,
-  'Athletics': 0.98,
+  // Sutter Health Park (West Sacramento) plays hot: small MiLB park, hitter-friendly
+  // dimensions/air. Prior 0.98 caused the model to spam losing Unders here; bumped to 1.07.
+  'Athletics': 1.07,
   'New York Mets': 0.97,
   'Miami Marlins': 0.97,
   'Tampa Bay Rays': 0.96,
